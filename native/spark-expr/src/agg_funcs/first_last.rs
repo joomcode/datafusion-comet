@@ -20,7 +20,8 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, GenericByteArray, PrimitiveArray,
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, GenericByteArray, ListArray,
+    ListBuilder, PrimitiveArray, PrimitiveBuilder,
 };
 use arrow::buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow::compute::nullif;
@@ -72,6 +73,9 @@ impl SparkFirstLast {
     }
 
     pub fn groups_supported_type(data_type: &DataType) -> bool {
+        if let DataType::List(field) = data_type {
+            return matches!(field.data_type(), DataType::Float32 | DataType::Float64);
+        }
         matches!(
             data_type,
             DataType::Boolean
@@ -173,6 +177,20 @@ impl AggregateUDFImpl for SparkFirstLast {
                 is_first,
                 ignore_nulls,
             ))),
+            DataType::List(field) if field.data_type() == &DataType::Float32 => {
+                Ok(Box::new(FirstLastGroupsAccumulator::new(
+                    FloatListStore::<Float32Type>::new(Arc::clone(field)),
+                    is_first,
+                    ignore_nulls,
+                )))
+            }
+            DataType::List(field) if field.data_type() == &DataType::Float64 => {
+                Ok(Box::new(FirstLastGroupsAccumulator::new(
+                    FloatListStore::<Float64Type>::new(Arc::clone(field)),
+                    is_first,
+                    ignore_nulls,
+                )))
+            }
             DataType::Int8 => primitive!(Int8Type),
             DataType::Int16 => primitive!(Int16Type),
             DataType::Int32 => primitive!(Int32Type),
@@ -388,6 +406,91 @@ impl<T: ByteArrayType> ValueStore for BytesStore<T> {
 
     fn size(&self) -> usize {
         self.values.capacity() * size_of::<Vec<u8>>() + self.heap + self.valid.capacity()
+    }
+}
+
+// A row accumulator keeps a slice of the input list's child array per group.
+// Each slice then charges the whole backing buffer to the ordered aggregate.
+// Own just the selected elements, including their validity, for each group.
+struct FloatListStore<T: ArrowPrimitiveType> {
+    field: FieldRef,
+    values: Vec<Option<PrimitiveArray<T>>>,
+    heap: usize,
+}
+
+impl<T: ArrowPrimitiveType> FloatListStore<T> {
+    fn new(field: FieldRef) -> Self {
+        Self {
+            field,
+            values: Vec::new(),
+            heap: 0,
+        }
+    }
+}
+
+impl<T: ArrowPrimitiveType + Send> ValueStore for FloatListStore<T> {
+    type Input = ListArray;
+
+    fn downcast(array: &ArrayRef) -> Result<&ListArray> {
+        match array.as_list_opt::<i32>() {
+            Some(list) if list.values().as_primitive_opt::<T>().is_some() => Ok(list),
+            _ => internal_err!("unexpected list input type {}", array.data_type()),
+        }
+    }
+
+    fn resize(&mut self, total_num_groups: usize) {
+        if total_num_groups > self.values.len() {
+            self.values.resize_with(total_num_groups, || None);
+        }
+    }
+
+    fn set(&mut self, group: usize, input: &ListArray, row: usize) {
+        let slot = &mut self.values[group];
+        if let Some(old) = slot.take() {
+            self.heap -= old.get_buffer_memory_size();
+        }
+        if input.is_valid(row) {
+            let offsets = input.value_offsets();
+            let start = offsets[row] as usize;
+            let len = offsets[row + 1] as usize - start;
+            let child = input.values().as_primitive::<T>().slice(start, len);
+            let mut builder = PrimitiveBuilder::<T>::with_capacity(len);
+            builder.append_array(&child);
+            let owned = builder.finish();
+            self.heap += owned.get_buffer_memory_size();
+            *slot = Some(owned);
+        }
+    }
+
+    fn emit(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let count = match emit_to {
+            EmitTo::All => self.values.len(),
+            EmitTo::First(n) => n,
+        };
+        let len = self.values[..count]
+            .iter()
+            .flatten()
+            .map(|a| a.len())
+            .sum::<usize>();
+        if len > i32::MAX as usize {
+            return exec_err!("FIRST/LAST list output exceeds i32 offsets ({len} elements)");
+        }
+        let values = emit_to.take_needed(&mut self.values);
+        let child = PrimitiveBuilder::<T>::with_capacity(len);
+        let mut builder =
+            ListBuilder::with_capacity(child, values.len()).with_field(Arc::clone(&self.field));
+        for value in values {
+            if let Some(array) = &value {
+                self.heap -= array.get_buffer_memory_size();
+                builder.values().append_array(array);
+            }
+            builder.append(value.is_some());
+        }
+        Ok(Arc::new(builder.finish()))
+    }
+
+    fn size(&self) -> usize {
+        self.values.capacity() * size_of::<Option<PrimitiveArray<T>>>() + self.heap
     }
 }
 
@@ -953,8 +1056,145 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn ordered_first_float_vectors_fit_in_a_bounded_pool() -> Result<()> {
+        use arrow::array::RecordBatch;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::datasource::source::DataSourceExec;
+        use datafusion::execution::{runtime_env::RuntimeEnvBuilder, TaskContext};
+        use datafusion::logical_expr::AggregateUDF;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+        use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr};
+        use datafusion::physical_plan::aggregates::{
+            AggregateExec, AggregateMode, PhysicalGroupBy,
+        };
+        use datafusion::physical_plan::{collect, InputOrderMode};
+        use datafusion::prelude::SessionConfig;
+
+        // A 1 MiB child buffer shared by 1024 groups used to count as 1 GiB.
+        let groups = 1024;
+        let vectors: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..groups).map(|i| Some(vec![Some(i as f32); 256])),
+        ));
+        let keys: ArrayRef = Arc::new(Int32Array::from_iter_values(0..groups as i32));
+        let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true; groups]));
+        let states = RecordBatch::try_from_iter([
+            ("key", Arc::clone(&keys)),
+            ("vector", Arc::clone(&vectors)),
+            ("is_set", flags),
+        ])?;
+        let schema = states.schema();
+        let key = col("key", &schema)?;
+        let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap();
+        let source = MemorySourceConfig::try_new(&[vec![states]], Arc::clone(&schema), None)?
+            .try_with_sort_information(vec![ordering])?;
+        let first = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::new_from_impl(SparkFirstLast::first())),
+            vec![col("vector", &schema)?],
+        )
+        .schema(Arc::clone(&schema))
+        .alias("first")
+        .build()?;
+        let aggregate = AggregateExec::try_new(
+            AggregateMode::Final,
+            PhysicalGroupBy::new_single(vec![(key, "key".into())]),
+            vec![Arc::new(first)],
+            vec![None],
+            Arc::new(DataSourceExec::new(Arc::new(source))),
+            schema,
+        )?;
+        assert_eq!(aggregate.input_order_mode(), &InputOrderMode::Sorted);
+
+        let config = SessionConfig::new()
+            .with_batch_size(groups)
+            .set_bool("datafusion.execution.enable_migration_aggregate", true);
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_limit(16 << 20, 1.0)
+            .build_arc()?;
+        let ctx = TaskContext::default()
+            .with_session_config(config)
+            .with_runtime(runtime);
+        let batches = collect(Arc::new(aggregate), Arc::new(ctx)).await?;
+        let mut offset = 0;
+        for batch in batches {
+            let n = batch.num_rows();
+            assert_eq!(batch.column(0).as_ref(), keys.slice(offset, n).as_ref());
+            assert_eq!(batch.column(1).as_ref(), vectors.slice(offset, n).as_ref());
+            offset += n;
+        }
+        assert_eq!(offset, groups);
+        Ok(())
+    }
+
     #[test]
-    fn nested_types_keep_the_row_accumulator() {
+    fn float_lists_preserve_nulls_field_and_group_order() {
+        let lists = |rows: Vec<Option<Vec<Option<f64>>>>| -> ArrayRef {
+            let field = Field::new("element", DataType::Float64, true);
+            let mut builder = ListBuilder::new(PrimitiveBuilder::<Float64Type>::new())
+                .with_field(Arc::new(field));
+            builder.extend(rows);
+            Arc::new(builder.finish())
+        };
+        let empty = Some(vec![]);
+        let vector = Some(vec![Some(1.0), None, Some(-2.0)]);
+        let input = lists(vec![
+            Some(vec![Some(99.0)]),
+            None,
+            vector.clone(),
+            empty.clone(),
+            None,
+            vector.clone(),
+        ])
+        .slice(1, 5);
+        let mask = filter(vec![
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(true),
+            Some(false),
+        ]);
+        for (udaf, ignore_nulls, expected) in [
+            (SparkFirstLast::first(), false, vec![None, empty.clone()]),
+            (SparkFirstLast::last(), false, vec![vector.clone(), None]),
+            (
+                SparkFirstLast::first(),
+                true,
+                vec![vector.clone(), empty.clone()],
+            ),
+            (
+                SparkFirstLast::last(),
+                true,
+                vec![vector.clone(), empty.clone()],
+            ),
+        ] {
+            let new_acc = || accumulator(&udaf, input.data_type().clone(), ignore_nulls);
+            let mut partial = new_acc();
+            partial
+                .update_batch(&[Arc::clone(&input)], &[0, 0, 1, 1, 2], Some(&mask), 3)
+                .unwrap();
+            let state = partial.state(EmitTo::All).unwrap();
+            assert_eq!(
+                as_bools(&state[1]),
+                vec![Some(true), Some(true), Some(false)]
+            );
+            let mut merged = new_acc();
+            merged.merge_batch(&state, &[0, 1, 1], 2).unwrap();
+            let expected = lists(expected);
+            assert_eq!(state[0].data_type(), expected.data_type());
+            assert_eq!(
+                merged.evaluate(EmitTo::First(1)).unwrap().as_ref(),
+                expected.slice(0, 1).as_ref()
+            );
+            assert_eq!(
+                merged.evaluate(EmitTo::All).unwrap().as_ref(),
+                expected.slice(1, 1).as_ref()
+            );
+            assert_eq!(merged.size(), 0);
+        }
+    }
+
+    #[test]
+    fn other_nested_types_keep_the_row_accumulator() {
         let list = DataType::List(Arc::new(Field::new_list_field(DataType::Int32, true)));
         assert!(!SparkFirstLast::groups_supported_type(&list));
         assert!(SparkFirstLast::groups_supported_type(&DataType::Utf8));
