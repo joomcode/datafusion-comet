@@ -368,7 +368,7 @@ Materialize a completed ordered group range once, then slice it before consuming
 
 ### N04 — Unordered FIRST/LAST GroupsAccumulator
 
-Preserve the fast grouped accumulator for Spark FIRST/LAST without ordering, including ignore-null behavior and supported scalar/string/binary/boolean types.
+Preserve the fast grouped accumulator for Spark FIRST/LAST without ordering, including ignore-null behavior and supported scalar/string/binary/boolean types. For lists of Float32 or Float64, retain only the selected child values and their validity per group. Slices would charge the shared child buffer once per group in an ordered final aggregate.
 
 **Old Joom lineage:** `2fa930bc6`, `25f52bfce`.
 
