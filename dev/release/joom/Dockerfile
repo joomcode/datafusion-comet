@@ -49,7 +49,7 @@ ENV CC=gcc-10 \
     PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     RUSTUP_TOOLCHAIN=${RUST_VERSION}
 
-RUN curl --proto '=https' --tlsv1.2 -fsSLo /opt/comet-build/rustup-init.sh https://sh.rustup.rs \
+RUN curl --proto '=https' --tlsv1.2 -fsSLo /opt/comet-build/rustup-init.sh https://raw.githubusercontent.com/rust-lang/rustup/edbc831cec44dc2858a4a4dce768c74361d027dc/rustup-init.sh \
  && echo 'd890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6  /opt/comet-build/rustup-init.sh' | sha256sum -c - \
  && sh /opt/comet-build/rustup-init.sh -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
  && rm /opt/comet-build/rustup-init.sh \
