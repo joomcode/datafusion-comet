@@ -123,6 +123,15 @@ impl AggregateUDFImpl for SparkFirstLast {
     }
 
     fn accumulator(&self, acc_args: AccumulatorArgs) -> Result<Box<dyn Accumulator>> {
+        let data_type = acc_args.return_field.data_type();
+        if acc_args.order_bys.is_empty() && !acc_args.is_distinct && data_type.is_nested() {
+            return Ok(Box::new(NestedFirstLastAccumulator {
+                value: ScalarValue::try_from(data_type)?,
+                is_set: false,
+                is_first: self.is_first,
+                ignore_nulls: acc_args.ignore_nulls,
+            }));
+        }
         self.inner().accumulator(acc_args)
     }
 
@@ -215,6 +224,66 @@ impl AggregateUDFImpl for SparkFirstLast {
             DataType::LargeBinary => bytes!(LargeBinaryType),
             other => internal_err!("{} groups accumulator does not support {other}", self.name),
         }
+    }
+}
+
+// DataFusion 55.2 compacts nested values on update but not on merge. The row
+// adapter gives every group a slice of the same batch, so retaining even one
+// row can charge the whole batch to each group. Keep this local equivalent of
+// apache/datafusion#26743 until both FIRST and LAST compact on merge upstream.
+#[derive(Debug)]
+struct NestedFirstLastAccumulator {
+    value: ScalarValue,
+    is_set: bool,
+    is_first: bool,
+    ignore_nulls: bool,
+}
+
+impl NestedFirstLastAccumulator {
+    fn select(&mut self, values: &ArrayRef, selected: impl FnMut(usize) -> bool) -> Result<()> {
+        if self.is_first && self.is_set {
+            return Ok(());
+        }
+        let mut rows = 0..values.len();
+        let row = if self.is_first {
+            rows.position(selected)
+        } else {
+            rows.rposition(selected)
+        };
+        if let Some(row) = row {
+            self.value = ScalarValue::try_from_array(values, row)?.compacted();
+            self.is_set = true;
+        }
+        Ok(())
+    }
+}
+
+impl Accumulator for NestedFirstLastAccumulator {
+    fn update_batch(&mut self, values: &[ArrayRef]) -> Result<()> {
+        let ignore_nulls = self.ignore_nulls;
+        self.select(&values[0], |row| !ignore_nulls || values[0].is_valid(row))
+    }
+
+    fn merge_batch(&mut self, states: &[ArrayRef]) -> Result<()> {
+        // A selected NULL is distinct from an empty partial group. The partial
+        // accumulator has already applied IGNORE NULLS.
+        let flags = states[1].as_boolean();
+        if flags.len() != states[0].len() || flags.null_count() != 0 {
+            return internal_err!("FIRST/LAST requires one non-null is_set flag per value");
+        }
+        self.select(&states[0], |row| flags.value(row))
+    }
+
+    fn evaluate(&mut self) -> Result<ScalarValue> {
+        Ok(self.value.clone())
+    }
+
+    fn state(&mut self) -> Result<Vec<ScalarValue>> {
+        Ok(vec![self.value.clone(), ScalarValue::from(self.is_set)])
+    }
+
+    fn size(&self) -> usize {
+        size_of::<Self>() - size_of::<ScalarValue>() + self.value.size()
     }
 }
 
@@ -1058,6 +1127,25 @@ mod tests {
 
     #[tokio::test]
     async fn ordered_first_float_vectors_fit_in_a_bounded_pool() -> Result<()> {
+        let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..1024).map(|i| Some(vec![Some(i as f32); 256])),
+        );
+        check_ordered_vectors(SparkFirstLast::first(), Arc::new(vectors)).await
+    }
+
+    #[tokio::test]
+    async fn ordered_nested_first_and_last_fit_in_a_bounded_pool() -> Result<()> {
+        let vectors: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(
+            (0..1024).map(|i| Some(vec![Some(i); 256])),
+        ));
+        assert!(!SparkFirstLast::groups_supported_type(vectors.data_type()));
+        for udaf in [SparkFirstLast::first(), SparkFirstLast::last()] {
+            check_ordered_vectors(udaf, Arc::clone(&vectors)).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_ordered_vectors(udaf: SparkFirstLast, vectors: ArrayRef) -> Result<()> {
         use arrow::array::RecordBatch;
         use datafusion::datasource::memory::MemorySourceConfig;
         use datafusion::datasource::source::DataSourceExec;
@@ -1072,10 +1160,7 @@ mod tests {
         use datafusion::prelude::SessionConfig;
 
         // A 1 MiB child buffer shared by 1024 groups used to count as 1 GiB.
-        let groups = 1024;
-        let vectors: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
-            (0..groups).map(|i| Some(vec![Some(i as f32); 256])),
-        ));
+        let groups = vectors.len();
         let keys: ArrayRef = Arc::new(Int32Array::from_iter_values(0..groups as i32));
         let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true; groups]));
         let states = RecordBatch::try_from_iter([
@@ -1088,17 +1173,18 @@ mod tests {
         let ordering = LexOrdering::new([PhysicalSortExpr::new_default(Arc::clone(&key))]).unwrap();
         let source = MemorySourceConfig::try_new(&[vec![states]], Arc::clone(&schema), None)?
             .try_with_sort_information(vec![ordering])?;
-        let first = AggregateExprBuilder::new(
-            Arc::new(AggregateUDF::new_from_impl(SparkFirstLast::first())),
+        let name = udaf.name().to_owned();
+        let aggregate_expr = AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::new_from_impl(udaf)),
             vec![col("vector", &schema)?],
         )
         .schema(Arc::clone(&schema))
-        .alias("first")
+        .alias(name)
         .build()?;
         let aggregate = AggregateExec::try_new(
             AggregateMode::Final,
             PhysicalGroupBy::new_single(vec![(key, "key".into())]),
-            vec![Arc::new(first)],
+            vec![Arc::new(aggregate_expr)],
             vec![None],
             Arc::new(DataSourceExec::new(Arc::new(source))),
             schema,
@@ -1191,6 +1277,114 @@ mod tests {
             );
             assert_eq!(merged.size(), 0);
         }
+    }
+
+    // Explicitly request the scalar accumulator even for the float list types
+    // that normally take the specialized grouped path.
+    fn row_accumulator(
+        udaf: SparkFirstLast,
+        values: &ArrayRef,
+        ignore_nulls: bool,
+    ) -> Result<Box<dyn Accumulator>> {
+        use datafusion::logical_expr::AggregateUDF;
+        use datafusion::physical_expr::aggregate::AggregateExprBuilder;
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "v",
+            values.data_type().clone(),
+            true,
+        )]));
+        AggregateExprBuilder::new(
+            Arc::new(AggregateUDF::new_from_impl(udaf)),
+            vec![col("v", &schema)?],
+        )
+        .schema(schema)
+        .alias("selected")
+        .with_ignore_nulls(ignore_nulls)
+        .build()?
+        .create_accumulator()
+    }
+
+    #[test]
+    fn nested_merge_retains_only_the_selected_value() -> Result<()> {
+        use arrow::array::StructArray;
+
+        let floats: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..1024).map(|i| Some(vec![Some(i as f32); 256])),
+        ));
+        let doubles: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Float64Type, _, _>(
+            (0..1024).map(|i| Some(vec![Some(i as f64); 256])),
+        ));
+        let nested: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("items", floats.data_type().clone(), true)),
+            Arc::clone(&floats),
+        )]));
+        for values in [floats, doubles, nested] {
+            let slice = values.slice(511, 2);
+            let flags: ArrayRef = Arc::new(BooleanArray::from(vec![true, true]));
+            for (udaf, row) in [
+                (SparkFirstLast::first(), 511),
+                (SparkFirstLast::last(), 512),
+            ] {
+                let mut merged = row_accumulator(udaf, &values, false)?;
+                merged.merge_batch(&[Arc::clone(&slice), Arc::clone(&flags)])?;
+                assert_eq!(
+                    merged.evaluate()?,
+                    ScalarValue::try_from_array(&values, row)?
+                );
+                assert!(
+                    merged.size() < 16 * 1024,
+                    "retained {} bytes",
+                    merged.size()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_merge_distinguishes_unset_null_and_empty() -> Result<()> {
+        let values: ArrayRef = Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([
+            Some(vec![Some(99)]),
+            None,
+            Some(vec![]),
+            Some(vec![None, Some(7)]),
+            None,
+        ]));
+        let states = |flags: Vec<bool>| -> [ArrayRef; 2] {
+            [Arc::clone(&values), Arc::new(BooleanArray::from(flags))]
+        };
+        for first in [true, false] {
+            let udaf = if first {
+                SparkFirstLast::first
+            } else {
+                SparkFirstLast::last
+            };
+            let mut merged = row_accumulator(udaf(), &values, false)?;
+            merged.merge_batch(&states(vec![false; 5]))?;
+            assert_eq!(merged.state()?[1], ScalarValue::from(false));
+            merged.merge_batch(&states(vec![false, true, true, true, false]))?;
+            assert_eq!(merged.state()?[1], ScalarValue::from(true));
+            assert_eq!(
+                merged.evaluate()?,
+                ScalarValue::try_from_array(&values, if first { 1 } else { 3 })?
+            );
+            merged.merge_batch(&states(vec![false, false, true, false, false]))?;
+            assert_eq!(
+                merged.evaluate()?,
+                ScalarValue::try_from_array(&values, if first { 1 } else { 2 })?
+            );
+
+            let mut partial = row_accumulator(udaf(), &values, true)?;
+            partial.update_batch(&[values.slice(1, 1)])?;
+            assert_eq!(partial.state()?[1], ScalarValue::from(false));
+            partial.update_batch(&[values.slice(1, 4)])?;
+            assert_eq!(
+                partial.evaluate()?,
+                ScalarValue::try_from_array(&values, if first { 2 } else { 3 })?
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -370,6 +370,8 @@ Materialize a completed ordered group range once, then slice it before consuming
 
 Preserve the fast grouped accumulator for Spark FIRST/LAST without ordering, including ignore-null behavior and supported scalar/string/binary/boolean types. For lists of Float32 or Float64, retain only the selected child values and their validity per group. Slices would charge the shared child buffer once per group in an ordered final aggregate.
 
+The unordered, non-distinct scalar path compacts the selected nested value on both update and merge. Keep the `[value, is_set]` state layout so a selected NULL survives a merge. [DataFusion #26743](https://github.com/apache/datafusion/pull/26743) covers FIRST only. Before removing the local accumulator, verify both FIRST and LAST against the bounded-pool and sliced-state tests in `first_last.rs`.
+
 **Old Joom lineage:** `2fa930bc6`, `25f52bfce`.
 
 **Code:** [native/spark-expr/src/agg_funcs/first_last.rs](../../native/spark-expr/src/agg_funcs/first_last.rs), [native/core/src/execution/planner.rs](../../native/core/src/execution/planner.rs).
