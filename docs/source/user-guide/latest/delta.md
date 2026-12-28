@@ -64,7 +64,28 @@ guarded by DeltaScanContribSuite, which checks every DeltaScanConf entry's key, 
 |--------|-------------|---------------|
 | `spark.comet.scan.delta.dv.maxDeletedRowsPerFile` | Upper bound on a single file's deletion-vector cardinality (deleted row count) the native Delta scan will claim. Applying a deletion vector expands it into per-row selectors that are held in memory. This bound caps one file's selectors, not what a task holds: the selectors for every file in a partition stay held until the task finishes. The bound is a deliberately pessimistic planning-time proxy for that memory (deletion vector cardinality, not the exact selector count), so a large but contiguous deletion is declined the same as a large alternating one. Scans whose deletion vectors exceed this bound for any file fall back to Spark's reader. | 1000000 |
 | `spark.comet.scan.delta.enabled` | Whether to enable native Delta table scans. When enabled, DSv1 Delta table reads planned by delta-spark are executed through Comet's native Parquet scan, inheriting row-group pruning, page-index pruning, and filter pushdown, with deletion vectors applied inside the scan. Experimental: defaults to false, so adding the contrib jar does not by itself change how any query is read. | false |
+| `spark.comet.scan.delta.gcs.joomMetadataProvider.enabled` | Allow native Delta reads with Joom's GcsMetadataTokenProvider when every executor uses the same GKE metadata identity for native GCS and Hadoop. Set at application startup only. Other custom providers still fall back to Spark. | false |
 <!-- prettier-ignore-end -->
+
+### GKE metadata identity
+
+The Joom batch image gets Hadoop tokens from the default service account on the
+GKE metadata server. Its Java provider retries transient token failures. Native
+GCS obtains and refreshes its own tokens. It does not call the Java provider.
+
+Set `spark.comet.scan.delta.gcs.joomMetadataProvider.enabled=true` in the
+application SparkConf only after verifying that both clients use the same
+identity and permissions on every executor. Check for local gcloud ADC files
+and metadata endpoint overrides first. Leave this option off on shared or
+unverified deployments. SQL `SET` and reader options cannot enable it.
+
+Both the application's Hadoop configuration and the scan must use
+`fs.gs.auth.type=ACCESS_TOKEN_PROVIDER` with
+`fs.gs.auth.access.token.provider=com.joom.spark.gcs.GcsMetadataTokenProvider`.
+Extra credentials, impersonation or a delegation token binding still cause a
+fallback. To roll back, remove the opt-in and restart the application.
+
+### Deletion vectors
 
 When Spark splits a Parquet file into several tasks, each native Delta scan builds
 deletion-vector row selectors only for the row groups owned by its split. Deletion

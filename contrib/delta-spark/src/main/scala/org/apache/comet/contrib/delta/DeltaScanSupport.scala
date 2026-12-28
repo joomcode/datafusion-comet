@@ -28,6 +28,7 @@ import scala.jdk.CollectionConverters._
 
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.catalyst.expressions.{Alias, ExprId, GenericInternalRow, InputFileBlockLength, InputFileBlockStart, InputFileName}
 import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, GenericArrayData}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getExistenceDefaultValues
@@ -365,7 +366,11 @@ object DeltaScanSupport {
 
     // GCS's zero-I/O, conf-only credential-forwarding gate; ordered alongside the S3 credential
     // gates below since all presume a single, well-formed store identity per URI.
-    val gcsAuthReason = gcsHadoopOnlyAuthReason(hadoopConf, dataFileUris ++ dvUris)
+    val sc = scanExec.relation.sparkSession.sparkContext
+    val gcsAuthReason = gcsHadoopOnlyAuthReason(
+      hadoopConf,
+      dataFileUris ++ dvUris,
+      trustJoomMetadataProvider(sc.getConf, sc.hadoopConfiguration))
     if (gcsAuthReason.isDefined) {
       return gcsAuthReason
     }
@@ -1896,10 +1901,32 @@ object DeltaScanSupport {
 
   private val GcsAdcAuthTypes = Set("COMPUTE_ENGINE", "APPLICATION_DEFAULT")
 
+  private val GcsAuthTypeKey = "fs.gs.auth.type"
+  private val GcsTokenProviderKey = "fs.gs.auth.access.token.provider"
+  private val JoomMetadataKeys = Set(GcsAuthTypeKey, GcsTokenProviderKey)
+
+  // Match the exact pair and no other non-ADC auth settings. The connector can also use a
+  // delegation token in preference to the configured provider, outside the auth.* namespace.
+  private def usesJoomMetadataProvider(conf: Configuration, authKeys: Seq[String]): Boolean =
+    authKeys.toSet == JoomMetadataKeys &&
+      conf.getRaw(GcsAuthTypeKey) == "ACCESS_TOKEN_PROVIDER" &&
+      conf.getRaw(GcsTokenProviderKey) == "com.joom.spark.gcs.GcsMetadataTokenProvider" &&
+      !nonEmptyConf(conf, "fs.gs.delegation.token.binding")
+
+  // Only an application owner can attest that native ADC resolves to the same metadata
+  // identity on every executor. Neither SQL SET nor a reader option can opt the application in.
+  private[delta] def trustJoomMetadataProvider(
+      sparkConf: SparkConf,
+      applicationConf: Configuration): Boolean = {
+    val optIn = DeltaScanConf.COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED
+    val enabled = sparkConf.getBoolean(optIn.key, false)
+    enabled && usesJoomMetadataProvider(applicationConf, gcsAuthKeys(applicationConf))
+  }
+
   private def isGcsAdcEquivalent(key: String, value: String): Boolean = {
     val v = value.trim
     (GcsServiceAccountEnableKeys.contains(key) && v.equalsIgnoreCase("true")) ||
-    (key == "fs.gs.auth.type" && GcsAdcAuthTypes.contains(v.toUpperCase(java.util.Locale.ROOT)))
+    (key == GcsAuthTypeKey && GcsAdcAuthTypes.contains(v.toUpperCase(java.util.Locale.ROOT)))
   }
 
   /**
@@ -1958,13 +1985,15 @@ object DeltaScanSupport {
    */
   private[delta] def gcsHadoopOnlyAuthReason(
       hadoopConf: Configuration,
-      uris: Seq[URI]): Option[String] = {
+      uris: Seq[URI],
+      trustJoomMetadata: => Boolean = false): Option[String] = {
     val gcsUris = uris.filter(isGcsScheme)
     if (gcsUris.isEmpty) {
       return None
     }
     val authKeys = gcsAuthKeys(hadoopConf)
-    if (authKeys.isEmpty) {
+    val trustedPair = usesJoomMetadataProvider(hadoopConf, authKeys) && trustJoomMetadata
+    if (authKeys.isEmpty || trustedPair) {
       return None
     }
     val buckets = gcsUris.flatMap(gcsBucket).distinct.sorted
