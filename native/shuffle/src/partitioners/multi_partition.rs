@@ -365,7 +365,7 @@ impl<T: PartitionWriter> MultiPartitionShuffleRepartitioner<T> {
                         // greater than a bound. Equality stays in that bound's partition.
                         row_batch.iter().enumerate().for_each(|(row_idx, row)| {
                             partition_ids[row_idx] =
-                                bounds.as_slice().partition_point(|bound| bound.row() < row) as u32
+                                bounds.partition_point(|bound| bound.row() < row) as u32
                         });
                     }
 
