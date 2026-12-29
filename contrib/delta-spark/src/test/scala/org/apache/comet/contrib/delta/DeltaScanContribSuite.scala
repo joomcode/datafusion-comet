@@ -32,6 +32,7 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{Path, RawLocalFileSystem}
 import org.apache.hadoop.fs.s3a.{S3AFileSystem, S3AUtils}
 import org.apache.hadoop.security.alias.CredentialProviderFactory
+import org.apache.spark.SparkConf
 import org.apache.spark.sql.comet.CometDeltaNativeScanExec
 import org.apache.spark.sql.delta.DeltaLog
 import org.apache.spark.sql.delta.actions.DeletionVectorDescriptor
@@ -964,6 +965,91 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
     assert(
       DeltaScanSupport
         .gcsHadoopOnlyAuthReason(conf, Seq(new URI("gs://mybucket/part-0.parquet")))
+        .isEmpty)
+  }
+
+  private def joomMetadataConf(): Configuration = {
+    val conf = new Configuration(false)
+    conf.set("google.cloud.auth.service.account.enable", "true")
+    conf.set("fs.gs.auth.type", "ACCESS_TOKEN_PROVIDER")
+    conf.set("fs.gs.auth.access.token.provider", "com.joom.spark.gcs.GcsMetadataTokenProvider")
+    conf
+  }
+
+  test("gcsHadoopOnlyAuthReason accepts the image's provider by default unless disabled") {
+    val app = new SparkConf(false)
+    val key = DeltaScanConf.COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED.key
+    val conf = joomMetadataConf()
+    val uris = Seq(new URI("gs://bucket/data.parquet"))
+    def reason(base: Configuration): Option[String] =
+      DeltaScanSupport.gcsHadoopOnlyAuthReason(
+        conf,
+        uris,
+        DeltaScanSupport.trustJoomMetadataProvider(app, base))
+
+    assert(reason(joomMetadataConf()).isEmpty)
+    assert(reason(new Configuration(false)).isDefined)
+
+    app.set(key, "false")
+    conf.set(key, "true") // A reader option cannot override an application opt-out.
+    val declined = reason(conf)
+    assert(declined.exists(_.contains("fs.gs.auth.access.token.provider")))
+    assert(!declined.get.contains("GcsMetadataTokenProvider"))
+
+    app.set(key, "true")
+    assert(reason(new Configuration(false)).isDefined)
+    assert(reason(joomMetadataConf()).isEmpty)
+  }
+
+  test("gcsHadoopOnlyAuthReason never admits a partial or different token provider") {
+    val uris = Seq(new URI("gs://bucket/data.parquet"))
+    def declined(conf: Configuration): Boolean =
+      DeltaScanSupport.gcsHadoopOnlyAuthReason(conf, uris, trustJoomMetadata = true).isDefined
+
+    val conf = joomMetadataConf()
+    conf.unset("fs.gs.auth.type")
+    assert(declined(conf))
+    conf.set("fs.gs.auth.type", "COMPUTE_ENGINE")
+    assert(declined(conf))
+    conf.set("fs.gs.auth.type", "ACCESS_TOKEN_PROVIDER")
+    conf.unset("fs.gs.auth.access.token.provider")
+    assert(declined(conf))
+    conf.set("fs.gs.auth.access.token.provider", "other.GcsMetadataTokenProvider")
+    assert(declined(conf))
+  }
+
+  test("gcsHadoopOnlyAuthReason keeps conflicting credentials out of native scans and DVs") {
+    val uris = Seq(new URI("file:///data.parquet"), new URI("gs://bucket/dv.bin"))
+    val app = new SparkConf(false)
+      .set(DeltaScanConf.COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED.key, "true")
+    Seq(
+      "fs.gs.auth.service.account.json.keyfile" -> "/private/key.json",
+      "google.cloud.service.account.auth.email" -> "other@example.org",
+      "fs.gs.auth.impersonation.service.account" -> "target@example.org",
+      "google.cloud.auth.service.account.enable" -> "false",
+      "fs.gs.delegation.token.binding" -> "other.Binding").foreach { case (key, value) =>
+      val conf = joomMetadataConf()
+      conf.set(key, value)
+      assert(!DeltaScanSupport.trustJoomMetadataProvider(app, conf))
+      val reason =
+        DeltaScanSupport.gcsHadoopOnlyAuthReason(conf, uris, trustJoomMetadata = true)
+      assert(reason.exists(_.contains("bucket")))
+      assert(!reason.get.contains(value))
+    }
+  }
+
+  test("gcsHadoopOnlyAuthReason skips application checks for other stores and plain ADC") {
+    def unexpected: Boolean = fail("unexpected application configuration lookup")
+    assert(
+      DeltaScanSupport
+        .gcsHadoopOnlyAuthReason(joomMetadataConf(), Seq(new URI("s3a://bucket/a")), unexpected)
+        .isEmpty)
+    assert(
+      DeltaScanSupport
+        .gcsHadoopOnlyAuthReason(
+          new Configuration(false),
+          Seq(new URI("gs://bucket/a")),
+          unexpected)
         .isEmpty)
   }
 

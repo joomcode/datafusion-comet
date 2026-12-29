@@ -50,6 +50,16 @@ object DeltaScanConf {
       .booleanConf
       .createWithDefault(false)
 
+  val COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED: ConfigEntry[Boolean] =
+    ConfigBuilder("spark.comet.scan.delta.gcs.joomMetadataProvider.enabled")
+      .category(CATEGORY)
+      .doc(
+        "Allow native Delta reads with Joom's GcsMetadataTokenProvider when every executor " +
+          "uses the same GKE metadata identity for native GCS and Hadoop. Set at application " +
+          "startup only. Other custom providers still fall back to Spark.")
+      .booleanConf
+      .createWithDefault(true)
+
   val COMET_DELTA_MAX_DELETED_ROWS_PER_FILE: ConfigEntry[Long] =
     ConfigBuilder("spark.comet.scan.delta.dv.maxDeletedRowsPerFile")
       .category(CATEGORY)
@@ -70,7 +80,10 @@ object DeltaScanConf {
    * registers the entries -- see `CometConfigProvider`.
    */
   def all: Seq[ConfigEntry[_]] =
-    Seq(COMET_DELTA_MAX_DELETED_ROWS_PER_FILE, COMET_DELTA_NATIVE_ENABLED)
+    Seq(
+      COMET_DELTA_MAX_DELETED_ROWS_PER_FILE,
+      COMET_DELTA_NATIVE_ENABLED,
+      COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED)
 
   def scanEnabled: Boolean = COMET_DELTA_NATIVE_ENABLED.get()
 }

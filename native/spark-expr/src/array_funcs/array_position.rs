@@ -300,6 +300,43 @@ fn position_fallback<O: OffsetSizeTrait>(
     Ok(Arc::new(Int64Array::new(ScalarBuffer::from(result), nulls)))
 }
 
+#[derive(Debug, Hash, Eq, PartialEq)]
+pub struct SparkArrayPositionFunc {
+    signature: Signature,
+}
+
+impl Default for SparkArrayPositionFunc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SparkArrayPositionFunc {
+    pub fn new() -> Self {
+        Self {
+            signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
+        }
+    }
+}
+
+impl ScalarUDFImpl for SparkArrayPositionFunc {
+    fn name(&self) -> &str {
+        "spark_array_position"
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
+        Ok(DataType::Int64)
+    }
+
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
+        spark_array_position(&args.args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,42 +409,5 @@ mod tests {
         // {-0.0} is the first element and now matches {0.0}, matching Spark.
         assert_eq!(result, &Int64Array::from(vec![1]));
         Ok(())
-    }
-}
-
-#[derive(Debug, Hash, Eq, PartialEq)]
-pub struct SparkArrayPositionFunc {
-    signature: Signature,
-}
-
-impl Default for SparkArrayPositionFunc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SparkArrayPositionFunc {
-    pub fn new() -> Self {
-        Self {
-            signature: Signature::new(TypeSignature::Any(2), Volatility::Immutable),
-        }
-    }
-}
-
-impl ScalarUDFImpl for SparkArrayPositionFunc {
-    fn name(&self) -> &str {
-        "spark_array_position"
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn return_type(&self, _arg_types: &[DataType]) -> DataFusionResult<DataType> {
-        Ok(DataType::Int64)
-    }
-
-    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DataFusionResult<ColumnarValue> {
-        spark_array_position(&args.args)
     }
 }
