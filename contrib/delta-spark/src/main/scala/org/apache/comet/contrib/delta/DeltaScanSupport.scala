@@ -1913,13 +1913,13 @@ object DeltaScanSupport {
       conf.getRaw(GcsTokenProviderKey) == "com.joom.spark.gcs.GcsMetadataTokenProvider" &&
       !nonEmptyConf(conf, "fs.gs.delegation.token.binding")
 
-  // Only an application owner can attest that native ADC resolves to the same metadata
-  // identity on every executor. Neither SQL SET nor a reader option can opt the application in.
+  // Read only the application setting so neither SQL SET nor a reader option can override
+  // an operator's decision to disable native reads on a deployment with different identities.
   private[delta] def trustJoomMetadataProvider(
       sparkConf: SparkConf,
       applicationConf: Configuration): Boolean = {
-    val optIn = DeltaScanConf.COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED
-    val enabled = sparkConf.getBoolean(optIn.key, false)
+    val entry = DeltaScanConf.COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED
+    val enabled = sparkConf.getBoolean(entry.key, entry.defaultValue.get)
     enabled && usesJoomMetadataProvider(applicationConf, gcsAuthKeys(applicationConf))
   }
 

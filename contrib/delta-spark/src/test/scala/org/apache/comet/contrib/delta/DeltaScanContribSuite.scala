@@ -976,7 +976,7 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
     conf
   }
 
-  test("gcsHadoopOnlyAuthReason requires application opt-in and the image's provider") {
+  test("gcsHadoopOnlyAuthReason accepts the image's provider by default unless disabled") {
     val app = new SparkConf(false)
     val key = DeltaScanConf.COMET_DELTA_GCS_JOOM_METADATA_PROVIDER_ENABLED.key
     val conf = joomMetadataConf()
@@ -987,15 +987,18 @@ class DeltaScanContribSuite extends CometDeltaTestBase {
         uris,
         DeltaScanSupport.trustJoomMetadataProvider(app, base))
 
-    conf.set(key, "true") // A reader option cannot grant trust.
+    assert(reason(joomMetadataConf()).isEmpty)
+    assert(reason(new Configuration(false)).isDefined)
+
+    app.set(key, "false")
+    conf.set(key, "true") // A reader option cannot override an application opt-out.
     val declined = reason(conf)
     assert(declined.exists(_.contains("fs.gs.auth.access.token.provider")))
     assert(!declined.get.contains("GcsMetadataTokenProvider"))
+
     app.set(key, "true")
     assert(reason(new Configuration(false)).isDefined)
     assert(reason(joomMetadataConf()).isEmpty)
-    app.set(key, "false")
-    assert(reason(conf).isDefined)
   }
 
   test("gcsHadoopOnlyAuthReason never admits a partial or different token provider") {

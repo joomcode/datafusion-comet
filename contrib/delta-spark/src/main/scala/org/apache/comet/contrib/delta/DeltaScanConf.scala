@@ -58,7 +58,7 @@ object DeltaScanConf {
           "uses the same GKE metadata identity for native GCS and Hadoop. Set at application " +
           "startup only. Other custom providers still fall back to Spark.")
       .booleanConf
-      .createWithDefault(false)
+      .createWithDefault(true)
 
   val COMET_DELTA_MAX_DELETED_ROWS_PER_FILE: ConfigEntry[Long] =
     ConfigBuilder("spark.comet.scan.delta.dv.maxDeletedRowsPerFile")
